@@ -27,7 +27,7 @@ static brain_t *make_brain(size_t hidden)
 static int answers_xor(brain_t *brain, const float *in, const float *target,
     size_t rows)
 {
-    float out;
+    float out = 0.0f;
 
     for (size_t i = 0; i < rows; i++) {
         brain_predict(brain, in + i * 2, &out);
