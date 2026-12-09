@@ -25,7 +25,7 @@ static void cls_make(float *x, float *y, size_t n)
 {
     for (size_t i = 0; i < n; i++) {
         size_t c = i % 3;
-        float ang = 2.0f * (float)M_PI * (float)c / 3.0f;
+        float ang = 2.0f * 3.14159265f * (float)c / 3.0f;
         float r = 1.0f + 0.9f * (cls_rand() - 0.5f);
         float a = ang + 1.4f * (cls_rand() - 0.5f);
 
