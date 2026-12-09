@@ -1,19 +1,32 @@
 #pragma once
+#include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 
+static int checks;
 static int failures;
 
-static void expect(int ok, const char *what)
+#define CHECK(cond)                                                          \
+    do {                                                                     \
+        checks++;                                                            \
+        if (!(cond)) {                                                       \
+            failures++;                                                      \
+            fprintf(stderr, "%s:%d: CHECK(%s)\n", __FILE__, __LINE__, #cond); \
+        }                                                                    \
+    } while (0)
+
+static inline void tmp_path(char *buf, size_t size, const char *name)
 {
-    if (ok)
-        return;
-    fprintf(stderr, "FAIL: %s\n", what);
-    failures++;
+    const char *dir = getenv("TMPDIR");
+
+    snprintf(buf, size, "%s/brain_%s", dir && *dir ? dir : "/tmp", name);
 }
 
-static int finish(const char *name)
+static inline int finish(const char *suite)
 {
-    if (failures == 0)
-        printf("ok  %s\n", name);
-    return failures ? 1 : 0;
+    if (failures)
+        printf("%s: %d of %d checks failed\n", suite, failures, checks);
+    else
+        printf("%s: %d checks passed\n", suite, checks);
+    return failures != 0;
 }
