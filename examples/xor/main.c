@@ -1,5 +1,12 @@
+#define BRAIN_IMPLEMENTATION
 #include "brain.h"
 #include <stdio.h>
+
+static int fail(const char *what)
+{
+    fprintf(stderr, "%s failed: %s\n", what, brain_last_error());
+    return 1;
+}
 
 int main(void)
 {
@@ -29,10 +36,10 @@ int main(void)
     float out;
 
     if (!brain)
-        return 1;
+        return fail("brain_create");
     brain_randomize(brain, 7);
     if (brain_train(brain, &data, &cfg, &loss) != 0)
-        return 1;
+        return fail("brain_train");
     printf("final loss: %f\n", loss);
     for (size_t i = 0; i < data.nb_samples; i++) {
         brain_predict(brain, inputs + i * 2, &out);
@@ -40,10 +47,10 @@ int main(void)
             inputs[i * 2 + 1], out, targets[i]);
     }
     if (brain_save(brain, "xor.brain") != 0)
-        return 1;
+        return fail("brain_save");
     loaded = brain_load("xor.brain");
     if (!loaded)
-        return 1;
+        return fail("brain_load");
     brain_predict(loaded, inputs + 2, &out);
     printf("reloaded from xor.brain: 0 XOR 1 = %.4f\n", out);
     brain_free(loaded);

@@ -1,14 +1,16 @@
 CC ?= cc
-CFLAGS = -Wall -Wextra -Werror -O3 -pthread -I../..
-SRCS = $(wildcard ../../src/*.c)
+CFLAGS ?= -O3 -g
+LDLIBS ?= -lm -pthread
+ROOT = ../..
+WARNINGS = -std=c11 -Wall -Wextra -Wpedantic -Wshadow -Werror
 
-sine: main.c $(SRCS) ../../brain.h ../../src/brain_internal.h
-	$(CC) $(CFLAGS) main.c $(SRCS) -lm -o $@
+sine: main.c $(ROOT)/brain.h
+	$(CC) $(WARNINGS) -D_DEFAULT_SOURCE -I$(ROOT) $(CPPFLAGS) $(CFLAGS) main.c $(LDLIBS) -o $@
 
 run: sine
 	./sine
 
 clean:
-	rm -f sine sine.log
+	rm -rf sine sine.brain sine.log sine.dSYM
 
 .PHONY: run clean

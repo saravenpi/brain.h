@@ -1,14 +1,16 @@
 CC ?= cc
-CFLAGS = -Wall -Wextra -Werror -O3 -pthread -I../..
-SRCS = $(wildcard ../../src/*.c)
+CFLAGS ?= -O3 -g
+LDLIBS ?= -lm -pthread
+ROOT = ../..
+WARNINGS = -std=c11 -Wall -Wextra -Wpedantic -Wshadow -Werror
 
-xor: main.c $(SRCS) ../../brain.h ../../src/brain_internal.h
-	$(CC) $(CFLAGS) main.c $(SRCS) -lm -o $@
+xor: main.c $(ROOT)/brain.h
+	$(CC) $(WARNINGS) -I$(ROOT) $(CPPFLAGS) $(CFLAGS) main.c $(LDLIBS) -o $@
 
 run: xor
 	./xor
 
 clean:
-	rm -f xor xor.brain
+	rm -rf xor xor.brain xor.log xor.dSYM
 
 .PHONY: run clean

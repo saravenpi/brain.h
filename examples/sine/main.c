@@ -1,3 +1,4 @@
+#define BRAIN_IMPLEMENTATION
 #include "brain.h"
 #include <math.h>
 #include <stdio.h>
@@ -43,9 +44,11 @@ int main(void)
         .output_dim = 1,
     };
     brain_train_cfg_t cfg = {
-        .epochs = 1500,
+        .epochs = 300,
         .batch_size = 32,
-        .learning_rate = 0.05f,
+        .learning_rate = 0.01f,
+        .optimizer = BRAIN_OPT_ADAM,
+        .lr_decay = 0.99f,
         .max_threads = 4,
         .log_path = "sine.log",
     };
@@ -57,8 +60,10 @@ int main(void)
     fill_dataset();
     brain_randomize(brain, 3);
     printf("rmse before training: %f\n", rmse(brain));
-    if (brain_train(brain, &data, &cfg, NULL) != 0)
+    if (brain_train(brain, &data, &cfg, NULL) != 0) {
+        fprintf(stderr, "training failed: %s\n", brain_last_error());
         return 1;
+    }
     printf("rmse after training:  %f (loss per epoch in sine.log)\n", rmse(brain));
     for (float x = -3.0f; x <= 3.0f; x += 1.0f) {
         brain_predict(brain, &x, &out);
