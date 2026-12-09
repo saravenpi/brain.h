@@ -5,7 +5,7 @@ PREFIX ?= /usr/local
 DESTDIR ?=
 BUILD ?= build
 SAN ?=
-VERSION = 0.1.0
+VERSION = 0.2.0
 
 WARNINGS = -std=c11 -Wall -Wextra -Wpedantic -Wshadow -Werror
 INCLUDES = -I.
