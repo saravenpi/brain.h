@@ -22,7 +22,6 @@
           ];
 
           buildInputs = with pkgs; [
-            # Add C library dependencies here (e.g., zlib, openssl)
           ];
 
           makeFlags = [ "PREFIX=$(out)" ];
