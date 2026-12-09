@@ -4,45 +4,31 @@
 * file: feedforward.c
 */
 
-#include "brain.h"
+#include "brain_internal.h"
 
-void update_neuron(layer_t *prev_layer, neuron_t *neuron)
+static void layer_forward(
+    const brain_layer_t *layer, const float *x, brain_buffers_t *buf)
 {
-    double sum = 0.0;
+    const float *row;
+    float sum;
 
-    for (size_t i = 0; i < prev_layer->nb_neurons; i++)
-        sum += prev_layer->neurons[i]->output * neuron->w[i];
-    sum += neuron->bias;
-    neuron->output = neuron->activation(sum);
+    for (size_t i = 0; i < layer->out_dim; i++) {
+        row = layer->w + i * layer->in_dim;
+        sum = layer->b[i];
+        for (size_t j = 0; j < layer->in_dim; j++)
+            sum += row[j] * x[j];
+        buf->z[i] = sum;
+    }
+    brain_act_apply(layer->activation, buf->z, buf->a, layer->out_dim);
 }
 
-void update_layer(layer_t *layer, layer_t *prev_layer)
+void brain_forward(
+    const brain_t *brain, brain_workspace_t *ws, const float *input)
 {
-    for (size_t i = 0; i < layer->nb_neurons; i++)
-        update_neuron(prev_layer, layer->neurons[i]);
-}
+    const float *x = input;
 
-double *feedforward(brain_t *brain, double *input)
-{
-    layer_t *current_layer;
-    layer_t *prev_layer;
-    size_t output_size = brain->layers[brain->nb_layers - 1]->nb_neurons;
-    double *output = malloc(output_size * sizeof(double));
-
-    if (!output) {
-        perror("Failed to allocate memory for output");
-        exit(EXIT_FAILURE);
+    for (size_t l = 0; l < brain->nb_layers; l++) {
+        layer_forward(&brain->layers[l], x, &ws->layers[l]);
+        x = ws->layers[l].a;
     }
-    layer_t *input_layer = brain->layers[0];
-    for (size_t i = 0; i < input_layer->nb_neurons; i++)
-        input_layer->neurons[i]->output = input[i];
-    for (size_t i = 1; i < brain->nb_layers; i++) {
-        current_layer = brain->layers[i];
-        prev_layer = brain->layers[i - 1];
-        update_layer(current_layer, prev_layer);
-    }
-    layer_t *output_layer = brain->layers[brain->nb_layers - 1];
-    for (size_t i = 0; i < output_size; i++)
-        output[i] = output_layer->neurons[i]->output;
-    return output;
 }

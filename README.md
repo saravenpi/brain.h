@@ -1,177 +1,169 @@
 # brain.h
 
-A lightweight, zero-dependency machine learning library in C for building, training, and saving feedforward neural networks.
+A lightweight, dependency-free machine learning library in C for building, training, and saving feedforward neural networks.
 
 ## Features
 
-- **Simple C API** exposed through a single public header (`brain.h`)
-- **Configurable architectures** via `schema_t` (arbitrary layer counts and sizes)
-- **Built-in activation functions**: Sigmoid, ReLU, and Leaky ReLU (plus their derivatives)
-- **Single-threaded & multi-threaded training** (`train` and `train_parallelized`)
-- **Model persistence**: save and load trained weights to/from disk
+- **Opaque C API**: one public header (`brain.h`), every symbol prefixed `brain_`, internals free to change
+- **Flat matrix layout**: a neuron is a row of its layer's weight matrix, all parameters live in one 64-byte aligned block
+- **Activations as an enum**: linear, sigmoid, ReLU, leaky ReLU, tanh (serializable, and the compiler can vectorize the loops)
+- **Mini-batch training** with optional multi-threading: each thread owns a workspace, gradients are summed at the end of the batch
+- **Model persistence**: `brain_save` and `brain_load` store the architecture and the weights, no schema needed to load
 - **Cross-platform builds** via `Makefile` and Nix (`flake.nix`)
 
 ---
 
 ## Building
 
-### With Make
-
 ```bash
-make
-```
-
-This builds `libbrain.so` on Linux or `libbrain.dylib` on macOS.
-
-To install the library and header (defaults to `PREFIX=/usr/local`):
-
-```bash
+make          # libbrain.so (Linux) or libbrain.dylib (macOS)
+make test     # builds and runs every suite in tests/
+make examples # builds examples/xor and examples/sine
 make install PREFIX=/usr/local
 ```
 
-### With Nix
+With Nix:
 
 ```bash
-# Build the library in a reproducible sandbox (outputs to ./result)
 nix build
-
-# Enter the development shell (compiler, make, clangd, debugger)
 nix develop
 ```
 
 ---
 
-## Quick Start (XOR Example)
+## Quick start (XOR)
 
 ```c
 #include <stdio.h>
 #include "brain.h"
 
 int main(void) {
-    // 1. Define the network architecture: 2 inputs -> 4 hidden -> 1 output
-    size_t layers[] = {2, 4, 1};
-    schema_t schema = {
-        .layers = layers,
-        .nb_layers = 3,
-        .activation = sigmoid,
+    const float inputs[]  = {0, 0, 0, 1, 1, 0, 1, 1};
+    const float targets[] = {0, 1, 1, 0};
+
+    brain_layer_spec_t specs[] = {
+        { .size = 2, .activation = BRAIN_ACT_LINEAR },
+        { .size = 8, .activation = BRAIN_ACT_TANH },
+        { .size = 1, .activation = BRAIN_ACT_SIGMOID },
     };
+    brain_t *brain = brain_create(specs, 3);
+    if (!brain)
+        return 1;
 
-    brain_t *brain = create_brain(schema);
-    initialize_weights(brain);
-
-    // 2. Prepare the XOR dataset
-    double in0[] = {0.0, 0.0}, out0[] = {0.0};
-    double in1[] = {0.0, 1.0}, out1[] = {1.0};
-    double in2[] = {1.0, 0.0}, out2[] = {1.0};
-    double in3[] = {1.0, 1.0}, out3[] = {0.0};
-
-    sample_t samples[] = {
-        {in0, out0},
-        {in1, out1},
-        {in2, out2},
-        {in3, out3},
+    brain_dataset_t data = {
+        .inputs = inputs, .targets = targets,
+        .nb_samples = 4, .input_dim = 2, .output_dim = 1,
     };
-    dataset_t dataset = {
-        .samples = samples,
-        .nb_samples = 4,
+    brain_train_cfg_t cfg = {
+        .epochs = 4000,
+        .batch_size = 4,
+        .learning_rate = 0.5f,
+        .max_threads = 1,
+        .log_path = NULL,
     };
+    float loss;
+    if (brain_train(brain, &data, &cfg, &loss) != 0)
+        return 1;
 
-    // 3. Configure and run training
-    training_settings_t settings = {
-        .epsilon = 1e-6,
-        .epochs = 10000,
-        .max_cpu_threads = 4,
-        .learning_rate = 0.5,
-        .dataset = &dataset,
-        .training_log_file = NULL,
-    };
-
-    train(brain, settings);
-    // Or use multi-threaded training:
-    // train_parallelized(brain, settings);
-
-    // 4. Run inference
-    for (size_t i = 0; i < dataset.nb_samples; i++) {
-        double *pred = feedforward(brain, samples[i].input);
+    for (size_t i = 0; i < data.nb_samples; i++) {
+        float out;
+        brain_predict(brain, inputs + i * 2, &out);
         printf("%.0f XOR %.0f = %.4f (expected %.0f)\n",
-            samples[i].input[0], samples[i].input[1],
-            pred[0], samples[i].output[0]);
+            inputs[i * 2], inputs[i * 2 + 1], out, targets[i]);
     }
 
-    // 5. Save the trained model and clean up
-    save_brain(brain, "xor.brain");
-    free_brain(brain);
-
+    brain_save(brain, "xor.brain");
+    brain_free(brain);
     return 0;
 }
 ```
 
-Compile and link against `libbrain`:
+Compile it against the sources, or against the installed library:
 
 ```bash
-cc main.c -I. -L. -lbrain -lm -Wl,-rpath,. -o xor
-./xor
+cc main.c -I. src/*.c -pthread -lm -o xor
+cc main.c -lbrain -lm -o xor          # after make install
 ```
 
 ---
 
-## API Reference
+## Examples
 
-### Core Structures
+Each example is a standalone folder with a `main.c` and a `Makefile` that builds against the sources in this repo.
 
-| Type | Description |
+| Folder | What it shows |
 | :--- | :--- |
-| `brain_t` | Top-level neural network containing an array of `layer_t *` layers. |
-| `layer_t` | A single layer containing an array of `neuron_t *` neurons. |
-| `neuron_t` | Holds weights (`w`), gradients (`dw`), bias (`bias`, `db`), `output`, `delta`, and activation function. |
-| `schema_t` | Network blueprint: layer sizes array (`layers`), `nb_layers`, and `activation` function pointer. |
-| `sample_t` | A single training pair (`double *input`, `double *output`). |
-| `dataset_t` | Collection of `sample_t` entries (`samples`, `nb_samples`). |
-| `training_settings_t` | Hyperparameters: `epsilon`, `epochs`, `max_cpu_threads`, `learning_rate`, `dataset`, and optional `training_log_file`. |
+| `examples/xor` | Classification: train, predict, save to `xor.brain`, reload. |
+| `examples/sine` | Regression: fit `sin(x)` with two tanh layers, batch 32 on 4 threads, per-epoch loss in `sine.log`. |
 
-### Lifecycle
-
-- `brain_t *create_brain(schema_t schema)` — Allocates a network matching the given schema.
-- `void initialize_weights(brain_t *brain)` — Initializes all neuron weights and biases.
-- `void free_brain(brain_t *brain)` — Frees all memory associated with the network.
-
-### Inference & Backpropagation
-
-- `double *feedforward(brain_t *brain, double *input)` — Runs a forward pass and returns the output layer values.
-- `void backpropagate(brain_t *brain, double *predictions, double *expected, double epsilon)` — Computes gradients from predicted vs. expected outputs.
-- `void update_weights(brain_t *brain, double learning_rate)` — Applies computed gradients using the given learning rate.
-
-### Training
-
-- `void train(brain_t *brain, training_settings_t settings)` — Trains the network sequentially.
-- `void train_parallelized(brain_t *brain, training_settings_t settings)` — Trains the network across up to `settings.max_cpu_threads` threads.
-
-### Persistence
-
-- `void save_brain(brain_t *brain, const char *filename)` — Saves network weights to a file.
-- `brain_t *load_brain(const char *filename, schema_t schema)` — Loads a saved network from disk using the matching schema.
-
-### Activation Functions & Utilities
-
-- `sigmoid(double x)` / `sigmoid_derivative(double x)`
-- `relu(double x)` / `relu_derivative(double x)`
-- `leaky_relu(double x)` / `leaky_relu_derivative(double x)`
-- `rand_double(void)`
+```bash
+make -C examples/xor run
+make -C examples/sine run
+```
 
 ---
 
-## Project Structure
+## API
+
+| Function | Description |
+| :--- | :--- |
+| `brain_create(specs, nb_specs)` | Builds a network. `specs[0]` is the input layer (activation ignored). Returns `NULL` on invalid specs or allocation failure. |
+| `brain_free(brain)` | Frees the network. |
+| `brain_randomize(brain, seed)` | Redraws all weights (Xavier, He for ReLU layers) and zeroes the biases. `brain_create` seeds from the clock; call this for reproducible runs. |
+| `brain_input_dim(brain)`, `brain_output_dim(brain)` | Dimensions of the network. |
+| `brain_predict(brain, input, output)` | Forward pass. Not reentrant on the same brain. |
+| `brain_train(brain, dataset, cfg, &final_loss)` | Mini-batch gradient descent on `0.5 * sum((output - target)^2)`. Returns `0` on success, `-1` on error. |
+| `brain_save(brain, path)` / `brain_load(path)` | Binary persistence. `brain_load` returns `NULL` on a missing, truncated or malformed file. |
+
+### Training config
+
+| Field | Meaning |
+| :--- | :--- |
+| `epochs` | Passes over the dataset. Samples are reshuffled every epoch. |
+| `batch_size` | Samples per weight update. `0` means full batch. |
+| `learning_rate` | Step size. The gradient is averaged over the batch. |
+| `max_threads` | Threads per batch (below 1 means 1). Threads are spawned per batch, so it pays off with large batches. |
+| `log_path` | Optional file. One `epoch loss` line is appended per epoch. |
+
+### Limits
+
+At most 1024 layers and 65536 neurons per layer. The file format assumes a little-endian host.
+
+---
+
+## Memory layout
+
+For `{2, 4, 1}` there are 2 weight layers (`nb_layers = 2`):
+
+1. `layers[0]`: `in_dim = 2`, `out_dim = 4`, `w` holds 8 floats (`w[i * in_dim + j]`).
+2. `layers[1]`: `in_dim = 4`, `out_dim = 1`, `w` holds 4 floats.
+
+All `w` and `b` arrays are slices of one `aligned_alloc(64, ...)` block. Per-pass buffers (`z`, `a`, `delta`, `dw`, `db`) live in a separate `brain_workspace_t`, one per training thread, so the weights stay read-only during forward and backward.
+
+---
+
+## Project structure
 
 ```text
 .
-├── brain.h              # Public API header
-├── Makefile             # Build & install rules
-├── flake.nix            # Nix package & dev shell
-└── src/
-    ├── brain.c          # Network allocation, initialization, and cleanup
-    ├── feedforward.c    # Forward pass
-    ├── backpropagate.c  # Gradient computation and weight updates
-    ├── train.c          # Sequential and parallelized training loops
-    ├── file.c           # Model serialization (save/load)
-    └── utils.c          # Activation functions and math helpers
+├── brain.h                  # Public API
+├── Makefile
+├── flake.nix
+├── src/
+│   ├── brain_internal.h     # Layers, workspaces, internal helpers
+│   ├── brain.c              # Create, free, randomize, workspaces, predict
+│   ├── feedforward.c        # Forward pass
+│   ├── backpropagate.c      # Backward pass, gradient accumulation
+│   ├── train.c              # Mini-batch loop and thread fan-out
+│   ├── file.c               # Save and load
+│   └── utils.c              # Activations and their derivatives
+├── tests/
+│   ├── check.h              # Tiny expect/finish helpers
+│   ├── xor.c                # XOR, 1 and 4 threads, save/load, invalid input
+│   ├── gradient.c           # Finite-difference gradient check, memory layout
+│   ├── persistence.c        # Roundtrip, corrupted and truncated files
+│   └── training.c           # Determinism, batching, threads, logs, bad arguments
+└── examples/
+    ├── xor/
+    └── sine/
 ```

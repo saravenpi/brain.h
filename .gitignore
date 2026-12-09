@@ -6,3 +6,10 @@ example/
 .DS_Store
 todo.md
 *.log
+*.brain
+tests/*
+!tests/*.c
+!tests/*.h
+examples/*/*
+!examples/*/main.c
+!examples/*/Makefile

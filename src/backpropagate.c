@@ -4,99 +4,68 @@
 * file: backpropagate.c
 */
 
-#include "brain.h"
+#include "brain_internal.h"
+#include <string.h>
 
-void update_weights(brain_t *brain, double learning_rate)
+static void output_delta(const brain_t *brain, brain_workspace_t *ws,
+    const float *target)
 {
-    layer_t *layer;
-    neuron_t *neuron;
+    const brain_layer_t *layer = &brain->layers[brain->nb_layers - 1];
+    brain_buffers_t *buf = &ws->layers[brain->nb_layers - 1];
+    float err;
 
-    for (size_t layer_i = 1; layer_i < brain->nb_layers; layer_i++) {
-        layer = brain->layers[layer_i];
-        for (size_t neuron_i = 0; neuron_i < layer->nb_neurons; neuron_i++) {
-            neuron = layer->neurons[neuron_i];
-            for (size_t weight_i = 0; weight_i < neuron->nb_w; weight_i++)
-                neuron->w[weight_i] += learning_rate * neuron->dw[weight_i];
-            neuron->bias += learning_rate * neuron->db;
-        }
+    for (size_t i = 0; i < layer->out_dim; i++) {
+        err = buf->a[i] - target[i];
+        buf->delta[i] = err;
+        ws->loss += 0.5 * (double)err * (double)err;
+    }
+    brain_act_grad(
+        layer->activation, buf->z, buf->a, buf->delta, layer->out_dim);
+}
+
+static void accumulate(const brain_layer_t *layer, brain_buffers_t *buf,
+    const float *prev_a)
+{
+    float *row;
+    float d;
+
+    for (size_t i = 0; i < layer->out_dim; i++) {
+        d = buf->delta[i];
+        row = buf->dw + i * layer->in_dim;
+        for (size_t j = 0; j < layer->in_dim; j++)
+            row[j] += d * prev_a[j];
+        buf->db[i] += d;
     }
 }
 
-void calculate_output_layer_error_and_delta(
-    brain_t *brain, double *predictions, double *expected)
+static void propagate(const brain_layer_t *layer, const brain_buffers_t *buf,
+    const brain_layer_t *prev_layer, brain_buffers_t *prev)
 {
-    layer_t *output_layer = brain->layers[brain->nb_layers - 1];
-    neuron_t *neuron;
-    double error;
+    const float *row;
+    float d;
 
-    for (size_t neuron_i = 0; neuron_i < output_layer->nb_neurons;
-         neuron_i++) {
-        neuron = output_layer->neurons[neuron_i];
-        error = expected[neuron_i] - predictions[neuron_i];
-        if (neuron->activation == sigmoid)
-            neuron->delta = error * sigmoid_derivative(neuron->output);
-        else if (neuron->activation == relu)
-            neuron->delta = error * relu_derivative(neuron->output);
-        else if (neuron->activation == leaky_relu)
-            neuron->delta = error * leaky_relu_derivative(neuron->output);
+    memset(prev->delta, 0, layer->in_dim * sizeof(float));
+    for (size_t i = 0; i < layer->out_dim; i++) {
+        row = layer->w + i * layer->in_dim;
+        d = buf->delta[i];
+        for (size_t j = 0; j < layer->in_dim; j++)
+            prev->delta[j] += row[j] * d;
     }
+    brain_act_grad(
+        prev_layer->activation, prev->z, prev->a, prev->delta, layer->in_dim);
 }
 
-void calculate_hidden_errors_and_deltas(
-    brain_t *brain, double *predictions, double *expected)
+void brain_backward(const brain_t *brain, brain_workspace_t *ws,
+    const float *input, const float *target)
 {
-    layer_t *layer;
-    layer_t *next_layer;
-    neuron_t *neuron;
-    neuron_t *next_neuron;
-    double error;
+    const float *prev_a;
 
-    for (size_t layer_i = brain->nb_layers - 2; layer_i > 0; layer_i--) {
-        layer = brain->layers[layer_i];
-        next_layer = brain->layers[layer_i + 1];
-        for (size_t neuron_i = 0; neuron_i < layer->nb_neurons; neuron_i++) {
-            neuron = layer->neurons[neuron_i];
-            error = 0.0;
-            for (size_t next_neuron_i = 0;
-                 next_neuron_i < next_layer->nb_neurons; next_neuron_i++) {
-                next_neuron = next_layer->neurons[next_neuron_i];
-                error += next_neuron->delta * next_neuron->w[neuron_i];
-            }
-            if (neuron->activation == sigmoid)
-                neuron->delta = error * sigmoid_derivative(neuron->output);
-            else if (neuron->activation == relu)
-                neuron->delta = error * relu_derivative(neuron->output);
-            else if (neuron->activation == leaky_relu)
-                neuron->delta = error * leaky_relu_derivative(neuron->output);
-        }
+    output_delta(brain, ws, target);
+    for (size_t l = brain->nb_layers; l-- > 0;) {
+        prev_a = l == 0 ? input : ws->layers[l - 1].a;
+        accumulate(&brain->layers[l], &ws->layers[l], prev_a);
+        if (l > 0)
+            propagate(&brain->layers[l], &ws->layers[l], &brain->layers[l - 1],
+                &ws->layers[l - 1]);
     }
-}
-
-void calculate_gradients_weights_and_biases(brain_t *brain, double epsilon)
-{
-    layer_t *layer;
-    layer_t *prev_layer;
-    neuron_t *neuron;
-
-    for (size_t layer_i = 1; layer_i < brain->nb_layers; layer_i++) {
-        layer = brain->layers[layer_i];
-        prev_layer = brain->layers[layer_i - 1];
-        for (size_t neuron_i = 0; neuron_i < layer->nb_neurons; neuron_i++) {
-            neuron = layer->neurons[neuron_i];
-            for (size_t weight_i = 0; weight_i < neuron->nb_w; weight_i++) {
-                neuron->dw[weight_i] =
-                    neuron->delta *
-                    (prev_layer->neurons[weight_i]->output + epsilon);
-            }
-            neuron->db = neuron->delta;
-        }
-    }
-}
-
-void backpropagate(
-    brain_t *brain, double *predictions, double *expected, double epsilon)
-{
-    calculate_output_layer_error_and_delta(brain, predictions, expected);
-    calculate_hidden_errors_and_deltas(brain, predictions, expected);
-    calculate_gradients_weights_and_biases(brain, epsilon);
 }

@@ -4,168 +4,204 @@
 * file: brain.c
 */
 
-#include "brain.h"
+#include "brain_internal.h"
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
 
-neuron_t *create_neuron(size_t nb_inputs, activation_function_t activation)
+size_t brain_pad(size_t floats)
 {
-    neuron_t *neuron = (neuron_t *)malloc(sizeof(neuron_t));
-
-    if (!neuron) {
-        perror("Failed to allocate memory for neuron");
-        exit(EXIT_FAILURE);
-    }
-    neuron->w = (double *)malloc(nb_inputs * sizeof(double));
-    if (!neuron->w) {
-        free(neuron);
-        perror("Failed to allocate memory for neuron");
-        exit(EXIT_FAILURE);
-    }
-    neuron->dw = (double *)malloc(nb_inputs * sizeof(double));
-    if (!neuron->dw) {
-        free(neuron->w);
-        free(neuron);
-        perror("Failed to allocate memory for neuron");
-        exit(EXIT_FAILURE);
-    }
-    neuron->nb_w = nb_inputs;
-    neuron->bias = 0.0;
-    neuron->db = 0.0;
-    neuron->output = 0.0;
-    neuron->delta = 0.0;
-    neuron->activation = activation;
-    return neuron;
+    return (floats + 15) & ~(size_t)15;
 }
 
-layer_t *create_layer(size_t nb_neurons, size_t nb_inputs_per_neuron,
-    activation_function_t activation)
+float *brain_arena_alloc(size_t floats)
 {
-    layer_t *layer = (layer_t *)malloc(sizeof(layer_t));
+    size_t bytes = brain_pad(floats) * sizeof(float);
+    float *arena = aligned_alloc(BRAIN_ALIGN, bytes);
 
-    if (!layer) {
-        perror("Failed to allocate memory for layer");
-        exit(EXIT_FAILURE);
-    }
-    layer->neurons = (neuron_t **)malloc(nb_neurons * sizeof(neuron_t *));
-    if (!layer->neurons) {
-        free(layer);
-        perror("Failed to allocate memory for neurons array");
-        exit(EXIT_FAILURE);
-    }
-    layer->nb_neurons = nb_neurons;
-    for (size_t i = 0; i < nb_neurons; i++)
-        layer->neurons[i] = create_neuron(nb_inputs_per_neuron, activation);
-    return layer;
+    if (arena)
+        memset(arena, 0, bytes);
+    return arena;
 }
 
-brain_t *create_brain(schema_t schema)
+uint32_t brain_rand_next(uint32_t *state)
 {
-    brain_t *brain = (brain_t *)malloc(sizeof(brain_t));
-    size_t nb_inputs;
+    uint32_t x = *state;
 
-    srand(time(NULL));
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    return x;
+}
 
-    if (!brain) {
-        perror("Failed to allocate memory for brain");
-        exit(EXIT_FAILURE);
+static int specs_valid(const brain_layer_spec_t *specs, size_t nb_specs)
+{
+    if (!specs || nb_specs < 2 || nb_specs > BRAIN_MAX_LAYERS)
+        return 0;
+    for (size_t i = 0; i < nb_specs; i++) {
+        if (specs[i].size == 0 || specs[i].size > BRAIN_MAX_SIZE)
+            return 0;
+        if (i > 0 && (unsigned)specs[i].activation > BRAIN_ACT_TANH)
+            return 0;
     }
-    printf("🧠 Creating brain with %zu layers\n", schema.nb_layers);
-    brain->layers = (layer_t **)malloc(schema.nb_layers * sizeof(layer_t *));
-    if (!brain->layers) {
-        free(brain);
-        perror("Failed to allocate memory for layers array");
-        exit(EXIT_FAILURE);
+    return 1;
+}
+
+static int brain_alloc(brain_t *brain, const brain_layer_spec_t *specs)
+{
+    size_t total = 0;
+    float *cursor;
+
+    brain->layers = calloc(brain->nb_layers, sizeof(brain_layer_t));
+    if (!brain->layers)
+        return -1;
+    for (size_t i = 0; i < brain->nb_layers; i++) {
+        brain->layers[i].in_dim = specs[i].size;
+        brain->layers[i].out_dim = specs[i + 1].size;
+        brain->layers[i].activation = specs[i + 1].activation;
+        total += brain_pad(specs[i].size * specs[i + 1].size);
+        total += brain_pad(specs[i + 1].size);
     }
-    brain->nb_layers = schema.nb_layers;
-    for (size_t i = 0; i < schema.nb_layers; i++) {
-        nb_inputs = (i == 0) ? 0 : schema.layers[i - 1];
-        brain->layers[i] = create_layer(schema.layers[i], nb_inputs, schema.activation);
+    brain->arena = brain_arena_alloc(total);
+    if (!brain->arena)
+        return -1;
+    cursor = brain->arena;
+    for (size_t i = 0; i < brain->nb_layers; i++) {
+        brain->layers[i].w = cursor;
+        cursor += brain_pad(brain->layers[i].in_dim * brain->layers[i].out_dim);
+        brain->layers[i].b = cursor;
+        cursor += brain_pad(brain->layers[i].out_dim);
     }
-    printf("🧠 Brain created\n");
+    brain->infer = brain_workspace_create(brain);
+    return brain->infer ? 0 : -1;
+}
+
+brain_t *brain_create(const brain_layer_spec_t *specs, size_t nb_specs)
+{
+    brain_t *brain;
+
+    if (!specs_valid(specs, nb_specs))
+        return NULL;
+    brain = calloc(1, sizeof(*brain));
+    if (!brain)
+        return NULL;
+    brain->input_dim = specs[0].size;
+    brain->output_dim = specs[nb_specs - 1].size;
+    brain->nb_layers = nb_specs - 1;
+    if (brain_alloc(brain, specs) != 0) {
+        brain_free(brain);
+        return NULL;
+    }
+    brain_randomize(brain, (uint32_t)time(NULL) ^ (uint32_t)(uintptr_t)brain);
     return brain;
 }
 
-void initialize_weights(brain_t *brain)
+void brain_free(brain_t *brain)
 {
-    layer_t *layer;
-    neuron_t *neuron;
-
-    for (size_t i = 1; i < brain->nb_layers; i++) {
-        layer = brain->layers[i];
-        for (size_t j = 0; j < layer->nb_neurons; j++) {
-            neuron = layer->neurons[j];
-            for (size_t k = 0; k < neuron->nb_w; k++) {
-                neuron->w[k] = ((double)rand() / RAND_MAX) * 2 - 1;
-                neuron->dw[k] = 0.0;
-            }
-            neuron->bias = ((double)rand() / RAND_MAX) * 2 - 1;
-            neuron->db = 0.0;
-        }
-    }
-}
-
-void free_brain(brain_t *brain)
-{
-    layer_t *layer;
-    neuron_t *neuron;
-
-    for (size_t i = 0; i < brain->nb_layers; i++) {
-        layer = brain->layers[i];
-        for (size_t j = 0; j < layer->nb_neurons; j++) {
-            neuron = layer->neurons[j];
-            free(neuron->w);
-            free(neuron->dw);
-            free(neuron);
-        }
-        free(layer->neurons);
-        free(layer);
-    }
+    if (!brain)
+        return;
+    brain_workspace_free(brain->infer);
+    free(brain->arena);
     free(brain->layers);
     free(brain);
 }
 
-void save_brain(brain_t *brain, const char *filename)
+static float weight_limit(const brain_layer_t *layer)
 {
-    FILE *file = fopen(filename, "wb");
-    layer_t *layer;
-    neuron_t *neuron;
-
-    if (!file) {
-        perror("Failed to open file for writing");
-        exit(EXIT_FAILURE);
-    }
-    for (size_t i = 0; i < brain->nb_layers; i++) {
-        layer = brain->layers[i];
-        for (size_t j = 0; j < layer->nb_neurons; j++) {
-            neuron = layer->neurons[j];
-            fwrite(neuron->w, sizeof(double), neuron->nb_w, file);
-            fwrite(&neuron->bias, sizeof(double), 1, file);
-        }
-    }
-    fclose(file);
-    printf("💾 Model saved to %s\n", filename);
+    if (layer->activation == BRAIN_ACT_RELU ||
+        layer->activation == BRAIN_ACT_LEAKY_RELU)
+        return sqrtf(6.0f / (float)layer->in_dim);
+    return sqrtf(6.0f / (float)(layer->in_dim + layer->out_dim));
 }
 
-brain_t *load_brain(const char *filename, schema_t schema)
+void brain_randomize(brain_t *brain, uint32_t seed)
 {
-    FILE *file = fopen(filename, "rb");
-    brain_t *brain;
-    layer_t *layer;
-    neuron_t *neuron;
+    uint32_t state = seed ? seed : 0x9E3779B9u;
+    float limit;
+    size_t count;
 
-    if (!file) {
-        perror("Failed to open model file");
-        exit(EXIT_FAILURE);
-    }
-    brain = create_brain(schema);
     for (size_t i = 0; i < brain->nb_layers; i++) {
-        layer = brain->layers[i];
-        for (size_t j = 0; j < layer->nb_neurons; j++) {
-            neuron = layer->neurons[j];
-            fread(neuron->w, sizeof(double), neuron->nb_w, file);
-            fread(&neuron->bias, sizeof(double), 1, file);
-        }
+        limit = weight_limit(&brain->layers[i]);
+        count = brain->layers[i].in_dim * brain->layers[i].out_dim;
+        for (size_t k = 0; k < count; k++)
+            brain->layers[i].w[k] =
+                limit * ((float)(brain_rand_next(&state) >> 8) / 8388608.0f - 1.0f);
+        memset(brain->layers[i].b, 0, brain->layers[i].out_dim * sizeof(float));
     }
-    fclose(file);
-    printf("💾 Model loaded from %s\n", filename);
-    return brain;
+}
+
+size_t brain_input_dim(const brain_t *brain)
+{
+    return brain->input_dim;
+}
+
+size_t brain_output_dim(const brain_t *brain)
+{
+    return brain->output_dim;
+}
+
+void brain_predict(brain_t *brain, const float *input, float *output)
+{
+    const brain_buffers_t *last = &brain->infer->layers[brain->nb_layers - 1];
+
+    brain_forward(brain, brain->infer, input);
+    memcpy(output, last->a, brain->output_dim * sizeof(float));
+}
+
+brain_workspace_t *brain_workspace_create(const brain_t *brain)
+{
+    brain_workspace_t *ws = calloc(1, sizeof(*ws));
+    size_t total = 0;
+    float *cursor;
+
+    if (!ws)
+        return NULL;
+    ws->layers = calloc(brain->nb_layers, sizeof(brain_buffers_t));
+    if (!ws->layers) {
+        free(ws);
+        return NULL;
+    }
+    for (size_t i = 0; i < brain->nb_layers; i++) {
+        total += 4 * brain_pad(brain->layers[i].out_dim);
+        total += brain_pad(brain->layers[i].in_dim * brain->layers[i].out_dim);
+    }
+    ws->arena = brain_arena_alloc(total);
+    if (!ws->arena) {
+        brain_workspace_free(ws);
+        return NULL;
+    }
+    cursor = ws->arena;
+    for (size_t i = 0; i < brain->nb_layers; i++) {
+        size_t n = brain_pad(brain->layers[i].out_dim);
+
+        ws->layers[i].z = cursor;
+        ws->layers[i].a = cursor + n;
+        ws->layers[i].delta = cursor + 2 * n;
+        ws->layers[i].db = cursor + 3 * n;
+        ws->layers[i].dw = cursor + 4 * n;
+        cursor += 4 * n +
+            brain_pad(brain->layers[i].in_dim * brain->layers[i].out_dim);
+    }
+    return ws;
+}
+
+void brain_workspace_free(brain_workspace_t *ws)
+{
+    if (!ws)
+        return;
+    free(ws->arena);
+    free(ws->layers);
+    free(ws);
+}
+
+void brain_workspace_reset(const brain_t *brain, brain_workspace_t *ws)
+{
+    for (size_t i = 0; i < brain->nb_layers; i++) {
+        memset(ws->layers[i].dw, 0,
+            brain->layers[i].in_dim * brain->layers[i].out_dim * sizeof(float));
+        memset(ws->layers[i].db, 0, brain->layers[i].out_dim * sizeof(float));
+    }
+    ws->loss = 0.0;
 }

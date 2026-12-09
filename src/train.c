@@ -4,155 +4,222 @@
 * file: train.c
 */
 
-#include "brain.h"
+#include "brain_internal.h"
 #include <pthread.h>
-#include <time.h>
+#include <stdio.h>
+#include <stdlib.h>
 
-void append_str_to_file(char *str, char *path);
+typedef struct {
+    const brain_t *brain;
+    const brain_dataset_t *data;
+    const size_t *order;
+    brain_workspace_t *ws;
+    size_t count;
+} job_t;
 
-pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+typedef struct {
+    brain_t *brain;
+    const brain_dataset_t *data;
+    size_t *order;
+    int nt;
+    brain_workspace_t **ws;
+    job_t *jobs;
+    pthread_t *threads;
+    int *spawned;
+} trainer_t;
 
-void update_loss(double *loss, brain_t *brain, double *expected)
+static void *job_run(void *arg)
 {
-    layer_t *output_layer = brain->layers[brain->nb_layers - 1];
+    job_t *job = arg;
+    const brain_dataset_t *data = job->data;
+    const float *input;
+    size_t idx;
 
-    for (size_t neuron_i = 0; neuron_i < output_layer->nb_neurons;
-         neuron_i++) {
-        *loss += pow(
-            expected[neuron_i] - output_layer->neurons[neuron_i]->output, 2);
+    brain_workspace_reset(job->brain, job->ws);
+    for (size_t k = 0; k < job->count; k++) {
+        idx = job->order[k];
+        input = data->inputs + idx * data->input_dim;
+        brain_forward(job->brain, job->ws, input);
+        brain_backward(job->brain, job->ws, input,
+            data->targets + idx * data->output_dim);
     }
-}
-
-void display_log(double loss, size_t epoch, time_t start, int epochs,
-    char *training_log_file)
-{
-    time_t now = time(NULL);
-    int time_elapsed = difftime(now, start);
-    int remaining_time = time_elapsed * (epochs - epoch) / epoch;
-
-    int remaining_hours = remaining_time / 3600;
-    int remaining_minutes = (remaining_time % 3600) / 60;
-    int remaining_seconds = remaining_time % 60;
-    char log_line[512];
-
-    sprintf(log_line, "%zu %f\n", epoch, loss);
-    printf(
-        "Epoch %zu, Time: %ld seconds, Loss: %f, ", epoch, now - start, loss);
-    printf("Remaining time: %d hours %d minutes %d seconds\n", remaining_hours,
-        remaining_minutes, remaining_seconds);
-    if (training_log_file != NULL) {
-        append_str_to_file(log_line, training_log_file);
-    }
-}
-
-void collect_predictions(
-    brain_t *brain, double *predictions, dataset_t training, size_t sample_i)
-{
-    layer_t *output_layer = brain->layers[brain->nb_layers - 1];
-
-    for (size_t neuron_i = 0; neuron_i < output_layer->nb_neurons; neuron_i++)
-        predictions[neuron_i] = output_layer->neurons[neuron_i]->output;
-}
-
-void *train_thread(void *arg)
-{
-    thread_data_t *data = (thread_data_t *)arg;
-    brain_t *brain = data->brain;
-    dataset_t training = data->training;
-    int start_sample = data->start_sample;
-    int end_sample = data->end_sample;
-    double learning_rate = data->learning_rate;
-    double epsilon = data->epsilon;
-    double local_loss = 0.0;
-    pthread_t thread_id = pthread_self();
-
-    for (int i = start_sample; i < end_sample; i++) {
-        double *predictions = feedforward(brain, training.samples[i].input);
-        double sample_loss = 0.0;
-        update_loss(&sample_loss, brain, training.samples[i].output);
-        local_loss += sample_loss;
-        backpropagate(brain, predictions, training.samples[i].output, epsilon);
-        update_weights(brain, learning_rate);
-    }
-    printf("[Thread %lu] Finished Training Loop\n", (unsigned long)thread_id);
-    pthread_mutex_lock(&mutex);
-    *data->loss += local_loss;
-    pthread_mutex_unlock(&mutex);
     return NULL;
 }
 
-void train_parallelized(brain_t *brain, training_settings_t settings)
+static void trainer_free(trainer_t *t)
 {
-    time_t start;
-    time_t end;
-    double loss;
-
-    printf("✨ Starting Parallelized Training...\n");
-    start = time(NULL);
-    for (int epoch = 0; epoch < settings.epochs; epoch++) {
-        loss = 0.0;
-        pthread_t threads[settings.max_cpu_threads];
-        thread_data_t thread_data[settings.max_cpu_threads];
-
-        int samples_per_thread =
-            settings.dataset->nb_samples / settings.max_cpu_threads;
-
-        for (int t = 0; t < settings.max_cpu_threads; t++) {
-            thread_data[t].brain = brain;
-            thread_data[t].training = *settings.dataset;
-            thread_data[t].start_sample = t * samples_per_thread;
-            thread_data[t].end_sample = (t == settings.max_cpu_threads - 1)
-                                            ? settings.dataset->nb_samples
-                                            : (t + 1) * samples_per_thread;
-            thread_data[t].learning_rate = settings.learning_rate;
-            thread_data[t].epsilon = settings.epsilon;
-            thread_data[t].loss = &loss;
-            pthread_create(
-                &threads[t], NULL, train_thread, (void *)&thread_data[t]);
-        }
-        for (int t = 0; t < settings.max_cpu_threads; t++) {
-            pthread_join(threads[t], NULL);
-        }
-        if (loss / settings.dataset->nb_samples < settings.epsilon)
-            break;
-        display_log(loss / settings.dataset->nb_samples, epoch + 1, start,
-            settings.epochs, settings.training_log_file);
-    }
-    end = time(NULL);
-    printf("🎉 Finished Training !\n Training time: %ld seconds\nFinal loss: "
-           "%f \n",
-        end - start, loss / settings.dataset->nb_samples);
+    if (t->ws)
+        for (int i = 0; i < t->nt; i++)
+            brain_workspace_free(t->ws[i]);
+    free(t->ws);
+    free(t->jobs);
+    free(t->threads);
+    free(t->spawned);
+    free(t->order);
 }
 
-void train(brain_t *brain, training_settings_t settings)
+static int trainer_init(
+    trainer_t *t, brain_t *brain, const brain_dataset_t *data, int nt)
 {
-    double *predictions;
-    time_t start;
-    time_t end;
-    double loss;
-
-    printf("✨ Starting Training...\n");
-    start = time(NULL);
-    for (int epoch = 0; epoch < settings.epochs; epoch++) {
-        loss = 0.0;
-        for (size_t sample_i = 0; sample_i < settings.dataset->nb_samples;
-             sample_i++) {
-            predictions =
-                feedforward(brain, settings.dataset->samples[sample_i].input);
-            update_loss(
-                &loss, brain, settings.dataset->samples[sample_i].output);
-            backpropagate(brain, predictions,
-                settings.dataset->samples[sample_i].output, settings.epsilon);
-            update_weights(brain, settings.learning_rate);
-        }
-        if (loss / settings.dataset->nb_samples < settings.epsilon)
-            break;
-        display_log(loss / settings.dataset->nb_samples, epoch + 1, start,
-            settings.epochs, settings.training_log_file);
+    t->brain = brain;
+    t->data = data;
+    t->nt = nt;
+    t->order = malloc(data->nb_samples * sizeof(size_t));
+    t->ws = calloc((size_t)nt, sizeof(*t->ws));
+    t->jobs = calloc((size_t)nt, sizeof(*t->jobs));
+    t->threads = calloc((size_t)nt, sizeof(*t->threads));
+    t->spawned = calloc((size_t)nt, sizeof(*t->spawned));
+    if (!t->order || !t->ws || !t->jobs || !t->threads || !t->spawned)
+        return -1;
+    for (int i = 0; i < nt; i++) {
+        t->ws[i] = brain_workspace_create(brain);
+        if (!t->ws[i])
+            return -1;
     }
-    end = time(NULL);
-    printf("🎉 Finished Training !\n Training time: %ld seconds\nFinal loss: "
-           "%f \n",
-        end - start, loss / settings.dataset->nb_samples);
-    printf("📄 Training logs are saved in %s\n", settings.training_log_file);
+    for (size_t k = 0; k < data->nb_samples; k++)
+        t->order[k] = k;
+    return 0;
+}
+
+static void shuffle(size_t *order, size_t n, uint32_t *rng)
+{
+    size_t j;
+    size_t tmp;
+
+    for (size_t i = n; i > 1; i--) {
+        j = brain_rand_next(rng) % i;
+        tmp = order[i - 1];
+        order[i - 1] = order[j];
+        order[j] = tmp;
+    }
+}
+
+static int split_batch(trainer_t *t, size_t start, size_t len)
+{
+    size_t used = (size_t)t->nt < len ? (size_t)t->nt : len;
+    size_t base = len / used;
+    size_t extra = len % used;
+    size_t offset = start;
+
+    for (size_t i = 0; i < used; i++) {
+        t->jobs[i].brain = t->brain;
+        t->jobs[i].data = t->data;
+        t->jobs[i].ws = t->ws[i];
+        t->jobs[i].order = t->order + offset;
+        t->jobs[i].count = base + (i < extra ? 1 : 0);
+        offset += t->jobs[i].count;
+    }
+    return (int)used;
+}
+
+static void run_jobs(trainer_t *t, int used)
+{
+    for (int i = 1; i < used; i++)
+        t->spawned[i] =
+            pthread_create(&t->threads[i], NULL, job_run, &t->jobs[i]) == 0;
+    job_run(&t->jobs[0]);
+    for (int i = 1; i < used; i++) {
+        if (t->spawned[i])
+            pthread_join(t->threads[i], NULL);
+        else
+            job_run(&t->jobs[i]);
+    }
+}
+
+static void add_grads(
+    const brain_layer_t *layer, brain_buffers_t *dst, const brain_buffers_t *src)
+{
+    for (size_t k = 0; k < layer->in_dim * layer->out_dim; k++)
+        dst->dw[k] += src->dw[k];
+    for (size_t k = 0; k < layer->out_dim; k++)
+        dst->db[k] += src->db[k];
+}
+
+static void sgd_step(
+    brain_layer_t *layer, const brain_buffers_t *grads, float scale)
+{
+    for (size_t k = 0; k < layer->in_dim * layer->out_dim; k++)
+        layer->w[k] -= scale * grads->dw[k];
+    for (size_t k = 0; k < layer->out_dim; k++)
+        layer->b[k] -= scale * grads->db[k];
+}
+
+static double finish_batch(trainer_t *t, int used, float scale)
+{
+    double loss = t->ws[0]->loss;
+
+    for (int i = 1; i < used; i++) {
+        loss += t->ws[i]->loss;
+        for (size_t l = 0; l < t->brain->nb_layers; l++)
+            add_grads(&t->brain->layers[l], &t->ws[0]->layers[l],
+                &t->ws[i]->layers[l]);
+    }
+    for (size_t l = 0; l < t->brain->nb_layers; l++)
+        sgd_step(&t->brain->layers[l], &t->ws[0]->layers[l], scale);
+    return loss;
+}
+
+static float run_epochs(
+    trainer_t *t, const brain_train_cfg_t *cfg, size_t batch, FILE *log)
+{
+    size_t n = t->data->nb_samples;
+    uint32_t rng = 0x2545F491u;
+    double loss;
+    double last = 0.0;
+    size_t len;
+    int used;
+
+    for (size_t epoch = 1; epoch <= cfg->epochs; epoch++) {
+        shuffle(t->order, n, &rng);
+        loss = 0.0;
+        for (size_t start = 0; start < n; start += batch) {
+            len = n - start < batch ? n - start : batch;
+            used = split_batch(t, start, len);
+            run_jobs(t, used);
+            loss += finish_batch(t, used, cfg->learning_rate / (float)len);
+        }
+        last = loss / (double)n;
+        if (log)
+            fprintf(log, "%zu %f\n", epoch, last);
+    }
+    return (float)last;
+}
+
+static int args_valid(const brain_t *brain, const brain_dataset_t *data,
+    const brain_train_cfg_t *cfg)
+{
+    if (!brain || !data || !cfg || !data->inputs || !data->targets)
+        return 0;
+    return data->nb_samples > 0 && data->input_dim == brain->input_dim &&
+        data->output_dim == brain->output_dim;
+}
+
+int brain_train(brain_t *brain, const brain_dataset_t *dataset,
+    const brain_train_cfg_t *cfg, float *final_loss)
+{
+    trainer_t t = {0};
+    FILE *log = NULL;
+    size_t batch;
+    int nt = cfg && cfg->max_threads > 1 ? cfg->max_threads : 1;
+    float loss = 0.0f;
+    int status;
+
+    if (!args_valid(brain, dataset, cfg))
+        return -1;
+    batch = cfg->batch_size;
+    if (batch == 0 || batch > dataset->nb_samples)
+        batch = dataset->nb_samples;
+    if ((size_t)nt > batch)
+        nt = (int)batch;
+    if (cfg->log_path && !(log = fopen(cfg->log_path, "a")))
+        return -1;
+    status = trainer_init(&t, brain, dataset, nt);
+    if (status == 0)
+        loss = run_epochs(&t, cfg, batch, log);
+    trainer_free(&t);
+    if (log)
+        fclose(log);
+    if (status == 0 && final_loss)
+        *final_loss = loss;
+    return status;
 }
