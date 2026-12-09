@@ -74,7 +74,7 @@ void *train_thread(void *arg)
         backpropagate(brain, predictions, training.samples[i].output, epsilon);
         update_weights(brain, learning_rate);
     }
-    printf("[Thread %lu] Finished Training Loop\n", thread_id);
+    printf("[Thread %lu] Finished Training Loop\n", (unsigned long)thread_id);
     pthread_mutex_lock(&mutex);
     *data->loss += local_loss;
     pthread_mutex_unlock(&mutex);
