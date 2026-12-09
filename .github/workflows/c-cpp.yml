@@ -6,12 +6,34 @@ on:
   pull_request:
     branches: [ "main" ]
 
-jobs:
-  build:
+permissions:
+  contents: read
 
-    runs-on: ubuntu-latest
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        cc: [gcc, clang]
+        exclude:
+          - os: macos-latest
+            cc: gcc
+
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      CC: ${{ matrix.cc }}
 
     steps:
-    - uses: actions/checkout@v4
-    - name: make
-      run: make
+    - uses: actions/checkout@v7
+    - name: test
+      run: make test
+    - name: examples
+      run: make examples
+    - name: address and undefined sanitizers
+      if: runner.os == 'Linux'
+      run: make sanitize
+    - name: thread sanitizer
+      if: runner.os == 'Linux'
+      run: make tsan

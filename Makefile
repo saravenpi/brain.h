@@ -1,61 +1,94 @@
 CC ?= cc
-CFLAGS = -Wall -Wextra -Werror -O3 -pthread -I. -Isrc
+CFLAGS ?= -O3 -g
+LDLIBS ?= -lm -pthread
 PREFIX ?= /usr/local
+DESTDIR ?=
+BUILD ?= build
+SAN ?=
+VERSION = 0.1.0
 
-UNAME_S := $(shell uname -s)
-ifeq ($(UNAME_S),Darwin)
-	LIB_EXT = dylib
-	LDFLAGS = -dynamiclib -install_name $(PREFIX)/lib/libbrain.dylib
-else
-	LIB_EXT = so
-	LDFLAGS = -shared
-endif
+WARNINGS = -std=c11 -Wall -Wextra -Wpedantic -Wshadow -Werror
+INCLUDES = -I.
+SANITIZE_FLAGS = -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
+THREAD_FLAGS = -fsanitize=thread
 
-LIB_SRCS := src/backpropagate.c \
-			src/brain.c \
-			src/feedforward.c \
-			src/file.c \
-			src/train.c \
-			src/utils.c
+TEST_SRCS = $(wildcard tests/*.c)
+TEST_BINS = $(patsubst tests/%.c,$(BUILD)/tests/%,$(TEST_SRCS))
+BENCH_BIN = $(BUILD)/bench/bench
+DEPS = $(TEST_BINS:=.d) $(BENCH_BIN).d
 
-LIB_OBJS = $(LIB_SRCS:.c=.o)
-LIB_NAME = libbrain.$(LIB_EXT)
+COMPILE = $(CC) $(WARNINGS) $(INCLUDES) $(CPPFLAGS) $(CFLAGS) $(SAN)
 
-all: $(LIB_NAME)
+all: $(TEST_BINS) $(BENCH_BIN) examples
 
-$(LIB_NAME): $(LIB_OBJS)
-	$(CC) $(LDFLAGS) -pthread -o $@ $^ -lm
+$(BUILD)/tests/%: tests/%.c tests/check.h brain.h
+	@mkdir -p $(@D)
+	$(COMPILE) -MMD -MP -MF $@.d $< $(LDLIBS) -o $@
 
-$(LIB_OBJS): brain.h src/brain_internal.h
+$(BENCH_BIN): bench/bench.c brain.h
+	@mkdir -p $(@D)
+	$(COMPILE) -D_POSIX_C_SOURCE=200809L -march=native -MMD -MP -MF $@.d $< $(LDLIBS) -o $@
 
-%.o: %.c
-	$(CC) $(CFLAGS) -fPIC -c $< -o $@
+test: $(TEST_BINS)
+	@for t in $(TEST_BINS); do $$t || exit 1; done
 
-TESTS = tests/xor tests/gradient tests/persistence tests/training
+check: test
 
-tests/%: tests/%.c tests/check.h $(LIB_SRCS) brain.h src/brain_internal.h
-	$(CC) $(CFLAGS) $< $(LIB_SRCS) -lm -o $@
+sanitize:
+	$(MAKE) BUILD=build/sanitize SAN="$(SANITIZE_FLAGS)" test
 
-test: $(TESTS)
-	@for t in $(TESTS); do ./$$t || exit 1; done
+tsan:
+	$(MAKE) BUILD=build/tsan SAN="$(THREAD_FLAGS)" test
 
-examples: $(LIB_SRCS) brain.h
+valgrind:
+	@command -v valgrind >/dev/null 2>&1 || { echo "valgrind not found in PATH" >&2; exit 1; }
+	$(MAKE) $(TEST_BINS)
+	@for t in $(TEST_BINS); do valgrind --error-exitcode=1 --leak-check=full --quiet $$t || exit 1; done
+
+bench: $(BENCH_BIN)
+	$(BENCH_BIN)
+
+examples:
 	$(MAKE) -C examples/xor
 	$(MAKE) -C examples/sine
+	$(MAKE) -C examples/mnist
 
-install: $(LIB_NAME)
-	mkdir -p $(PREFIX)/lib $(PREFIX)/include
-	cp $(LIB_NAME) $(PREFIX)/lib/
-	cp brain.h $(PREFIX)/include/
+examples-run: examples
+	$(MAKE) -s -C examples/xor run
+	$(MAKE) -s -C examples/sine run
+
+install: brain.h
+	install -d $(DESTDIR)$(PREFIX)/include $(DESTDIR)$(PREFIX)/lib/pkgconfig
+	install -m 644 brain.h $(DESTDIR)$(PREFIX)/include/brain.h
+	printf 'prefix=%s\nincludedir=$${prefix}/include\n\nName: brain\nDescription: Header-only C11 neural network library\nVersion: $(VERSION)\nCflags: -I$${includedir}\nLibs: -lm -pthread\n' '$(PREFIX)' > $(DESTDIR)$(PREFIX)/lib/pkgconfig/brain.pc
+
+uninstall:
+	rm -f $(DESTDIR)$(PREFIX)/include/brain.h $(DESTDIR)$(PREFIX)/lib/pkgconfig/brain.pc
 
 clean:
-	rm -f $(LIB_OBJS) $(TESTS)
+	rm -rf $(BUILD)
+	find . -name '*.dSYM' -type d -prune -exec rm -rf {} +
 	$(MAKE) -C examples/xor clean
 	$(MAKE) -C examples/sine clean
+	$(MAKE) -C examples/mnist clean
 
-fclean: clean
-	rm -f $(LIB_NAME)
+help:
+	@echo "make test        build and run every suite in tests/ (build/tests/)"
+	@echo "make check       same as make test"
+	@echo "make all         build the tests, the benchmark and the examples, run nothing"
+	@echo "make sanitize    run the suites under AddressSanitizer and UBSan (build/sanitize/)"
+	@echo "make tsan        run the suites under ThreadSanitizer (build/tsan/)"
+	@echo "make valgrind    run the suites under valgrind (needs valgrind in PATH)"
+	@echo "make bench       build and run the benchmark (-march=native)"
+	@echo "make examples    build examples/xor, examples/sine and examples/mnist"
+	@echo "make examples-run  build and run both examples, quietly"
+	@echo "make install     copy brain.h and brain.pc under PREFIX (DESTDIR stages it)"
+	@echo "make uninstall   remove the installed files"
+	@echo "make clean       remove build/ and the example products"
+	@echo ""
+	@echo "Variables: CC, CFLAGS, LDLIBS, CPPFLAGS, PREFIX (/usr/local), DESTDIR, BUILD (build)"
+	@echo "Example: CC=clang make sanitize"
 
-re: fclean all
+-include $(DEPS)
 
-.PHONY: all test examples install clean fclean re
+.PHONY: all test check sanitize tsan valgrind bench examples examples-run install uninstall clean help
