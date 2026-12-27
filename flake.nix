@@ -76,6 +76,7 @@
         devShells.default = pkgs.mkShell {
           packages = with pkgs; [
             clang
+            clang-tools
             gnumake
           ] ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
             gdb
